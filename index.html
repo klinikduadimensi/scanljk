@@ -1,0 +1,2381 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+  <title>Scanner LJK — DUA DIMENSI</title>
+  <script>
+/**
+ * ============================================================================
+ * LJK Digital DUA DIMENSI - Shared Layout Engine (layout.js)
+ * ============================================================================
+ * Menghitung seluruh koordinat elemen LJK dalam satuan milimeter (mm) relatif
+ * terhadap 4 penanda sudut (fiducial marks) di area baca.
+ *
+ * File ini dipakai BERSAMA oleh:
+ * 1. generator.html (untuk merender LJK A4 siap cetak)
+ * 2. scanner.html   (untuk memetakan koordinat piksel setelah perspective warp)
+ * 3. Code.gs        (opsional untuk validasi/konfigurasi di server)
+ *
+ * Karena generator dan scanner membaca objek JSON dari fungsi yang sama
+ * (LjkLayout.computeLayout), posisi bulatan tidak akan pernah berbeda.
+ * ============================================================================
+ */
+(function (global) {
+  'use strict';
+
+  var DEFAULT_CONFIG = {
+    nama_bimbel: 'DUA DIMENSI',
+    cabang: 'Yogyakarta - Pusat',
+    judul: 'LEMBAR JAWAB KOMPUTER (LJK)',
+    subjudul: 'TRYOUT UTBK / SNBT 2026',
+    periode: 'Tahun Ajaran 2026/2027',
+    catatan_footer: 'Gunakan pensil 2B atau pulpen hitam pekat. Jangan melipat atau mengotori lembar ini.',
+    logo_url: '',
+    warna_brand: '#0e58a6',
+    jumlah_soal: 40,
+    jumlah_kolom: 'auto',    // 'auto' | '1' | '2' | '3' | '4'
+    opsi: 'E',               // 'D' (A-D) atau 'E' (A-E)
+    mode_identitas: 'nomor', // 'nomor' | 'qr' | 'manual'
+    jumlah_digit_id: 6,      // 4..10 digit
+    kode_tes_aktif: true,    // true | false
+    kode_tes_digit: 2,       // 2 atau 3 digit
+    ambang_atas: 45,         // % piksel gelap minimum agar dianggap terisi
+    ambang_bawah: 22         // % batas bawah status 'ragu' (hapusan/tipis)
+  };
+
+  function clamp(num, min, max) {
+    return Math.max(min, Math.min(max, num));
+  }
+
+  function toBool(val, fallback) {
+    if (typeof val === 'boolean') return val;
+    if (typeof val === 'string') {
+      var s = val.trim().toLowerCase();
+      if (s === 'true' || s === 'ya' || s === '1' || s === 'yes') return true;
+      if (s === 'false' || s === 'tidak' || s === '0' || s === 'no') return false;
+    }
+    return fallback;
+  }
+
+  /**
+   * Menormalisasi konfigurasi dari sheet KONFIGURASI atau form generator.
+   */
+  function normalizeConfig(raw) {
+    var cfg = Object.assign({}, DEFAULT_CONFIG, raw || {});
+    cfg.jumlah_soal = clamp(parseInt(cfg.jumlah_soal, 10) || 40, 10, 100);
+    var rawKolom = String(cfg.jumlah_kolom || 'auto').trim().toLowerCase();
+    cfg.jumlah_kolom = ['1', '2', '3', '4'].indexOf(rawKolom) !== -1 ? rawKolom : 'auto';
+    cfg.opsi = String(cfg.opsi || 'E').toUpperCase() === 'D' ? 'D' : 'E';
+
+    var mode = String(cfg.mode_identitas || 'nomor').toLowerCase();
+    if (['nomor', 'qr', 'manual'].indexOf(mode) === -1) mode = 'nomor';
+    cfg.mode_identitas = mode;
+
+    cfg.jumlah_digit_id = clamp(parseInt(cfg.jumlah_digit_id, 10) || 6, 4, 10);
+    cfg.kode_tes_aktif = toBool(cfg.kode_tes_aktif, true);
+    cfg.kode_tes_digit = clamp(parseInt(cfg.kode_tes_digit, 10) || 2, 2, 3);
+    cfg.ambang_atas = clamp(parseFloat(cfg.ambang_atas) || 45, 20, 85);
+    cfg.ambang_bawah = clamp(parseFloat(cfg.ambang_bawah) || 22, 5, cfg.ambang_atas - 5);
+    cfg.warna_brand = /^#[0-9a-fA-F]{6}$/.test(String(cfg.warna_brand || ''))
+      ? cfg.warna_brand
+      : '#0e58a6';
+    return cfg;
+  }
+
+  /**
+   * Menentukan jumlah kolom soal berdasarkan konfigurasi atau otomatis dari jumlah soal.
+   * - Jika jumlah_kolom 1..4 dipilih, gunakan nilai tersebut.
+   * - Jika 'auto': 10..50 -> 2 kolom, 51..75 -> 3 kolom, 76..100 -> 4 kolom.
+   */
+  function getColumnCount(jumlahSoal, jumlahKolom) {
+    var k = parseInt(jumlahKolom, 10);
+    if (k >= 1 && k <= 4) return k;
+    if (jumlahSoal <= 50) return 2;
+    if (jumlahSoal <= 75) return 3;
+    return 4;
+  }
+
+  /**
+   * Menghitung seluruh objek JSON layout.
+   * Semua koordinat elemen baca dinyatakan dalam mm relatif terhadap pusat
+   * penanda sudut Kiri-Atas (TL) = (0, 0).
+   */
+  function computeLayout(rawConfig) {
+    var cfg = normalizeConfig(rawConfig);
+
+    // Dimensi kertas A4 Portrait (mm)
+    var page = {
+      widthMm: 210,
+      heightMm: 297,
+      marginXMm: 10,
+      marginTopMm: 8,
+      headerTopMm: 8,
+      headerHeightMm: 28,
+      footerTopMm: 285.5,
+      footerHeightMm: 6
+    };
+
+    // Dimensi Frame Area Baca (jarak antar PUSAT 4 penanda sudut)
+    // TL di A4 = (12, 42), BR di A4 = (198, 280) -> aman margin cetak A4!
+    var frameW = 186;
+    var frameH = 238;
+    var pxPerMm = 5; // 930 x 1190 px saat warp (cepat & tajam di HP Android)
+
+    var frame = {
+      originXMm: 12,
+      originYMm: 42,
+      widthMm: frameW,
+      heightMm: frameH,
+      markSizeMm: 8,
+      corners: {
+        TL: { xMm: 0, yMm: 0 },
+        TR: { xMm: frameW, yMm: 0 },
+        BR: { xMm: frameW, yMm: frameH },
+        BL: { xMm: 0, yMm: frameH }
+      },
+      // Penanda orientasi (kotak 5x5 mm) di sudut Kiri-Atas dalam frame
+      // Diletakkan di (12, 6) agar 100% di dalam area hasil warp.
+      orientationMark: {
+        xMm: 12,
+        yMm: 6,
+        sizeMm: 5
+      },
+      // Zona simetris lain untuk cek kertas terbalik 180 derajat / salah arah
+      orientationZones: {
+        TL: { xMm: 12, yMm: 6, sizeMm: 5 },
+        TR: { xMm: frameW - 12, yMm: 6, sizeMm: 5 },
+        BR: { xMm: frameW - 12, yMm: frameH - 6, sizeMm: 5 },
+        BL: { xMm: 12, yMm: frameH - 6, sizeMm: 5 }
+      }
+    };
+
+    // Ukuran kanvas standar hasil perspective warp di scanner
+    var warp = {
+      pxPerMm: pxPerMm,
+      widthPx: Math.round(frameW * pxPerMm),
+      heightPx: Math.round(frameH * pxPerMm)
+    };
+
+    // Spesifikasi bulatan standar (Â±5 mm)
+    var bubbleDiameterMm = 5.0;
+    var bubbleRadiusMm = bubbleDiameterMm / 2;
+    // Radius sampling bagian dalam bulatan (76%) agar garis tepi cetakan tidak ikut terhitung
+    var sampleRadiusMm = bubbleRadiusMm * 0.76;
+
+    // ------------------------------------------------------------------------
+    // ZONA IDENTITAS & KODE TES (y = 12 .. 80 mm dalam frame)
+    // ------------------------------------------------------------------------
+    var topZoneY = 12;
+    var topZoneHeight = 68;
+    var topZoneBottom = topZoneY + topZoneHeight; // 80 mm
+    var digitBoxY = topZoneY + 5.8;               // jarak 1.4mm di bawah header (4.4mm)
+    var digitBoxH = 5.2;
+    var digitPitchY = 5.35;                       // 10 baris -> pusat-ke-pusat 48.15 mm
+    var digitStartY = digitBoxY + digitBoxH + 1.5 + bubbleRadiusMm; // 1.5mm celah aman di bawah kotak tulis
+
+    var idGrid = null;
+    var qrBox = null;
+    var manualBox = null;
+    var idAreaW = (cfg.mode_identitas === 'nomor' && cfg.jumlah_digit_id > 8) ? 84 : 76;
+
+    if (cfg.mode_identitas === 'nomor') {
+      var digits = cfg.jumlah_digit_id;
+      var maxWidth = idAreaW - 4;
+      var digitPitchX = Math.min(8.2, maxWidth / digits);
+      var totalGridW = digits * digitPitchX;
+      var gridStartX = 7 + (idAreaW - totalGridW) / 2 + digitPitchX / 2;
+
+      var idBubbles = [];
+      var idColumns = [];
+      for (var d = 0; d < digits; d++) {
+        var cx = Number((gridStartX + d * digitPitchX).toFixed(3));
+        idColumns.push({
+          digitIndex: d,
+          xMm: cx,
+          boxYmm: digitBoxY,
+          boxWmm: Number(Math.min(6.4, digitPitchX - 1.2).toFixed(2)),
+          boxHmm: digitBoxH
+        });
+        for (var v = 0; v <= 9; v++) {
+          var cy = Number((digitStartY + v * digitPitchY).toFixed(3));
+          idBubbles.push({
+            digitIndex: d,
+            digitValue: v,
+            xMm: cx,
+            yMm: cy,
+            rMm: bubbleRadiusMm,
+            sampleRMm: Number(sampleRadiusMm.toFixed(3))
+          });
+        }
+      }
+      idGrid = {
+        xMm: 7,
+        yMm: topZoneY,
+        widthMm: idAreaW,
+        heightMm: topZoneHeight,
+        digits: digits,
+        digitPitchX: Number(digitPitchX.toFixed(3)),
+        digitPitchY: digitPitchY,
+        startYmm: digitStartY,
+        columns: idColumns,
+        bubbles: idBubbles
+      };
+    } else if (cfg.mode_identitas === 'qr') {
+      // QR Code di kiri atas (di bawah zona quiet mark TL)
+      qrBox = {
+        xMm: 7,
+        yMm: topZoneY,
+        widthMm: idAreaW,
+        heightMm: topZoneHeight,
+        qrXmm: 10,
+        qrYmm: topZoneY + 10,
+        qrSizeMm: 40,
+        infoXmm: 53,
+        infoYmm: topZoneY + 11,
+        infoWmm: idAreaW - 48
+      };
+    } else {
+      manualBox = {
+        xMm: 7,
+        yMm: topZoneY,
+        widthMm: idAreaW,
+        heightMm: topZoneHeight
+      };
+    }
+
+    // ------------------------------------------------------------------------
+    // KODE TES / MAPEL (opsional)
+    // ------------------------------------------------------------------------
+    var testCodeGrid = null;
+    var tcAreaX = 7 + idAreaW + 3;
+    var tcAreaW = 28;
+    if (cfg.kode_tes_aktif) {
+      var tcDigits = cfg.kode_tes_digit;
+      var tcPitchX = tcDigits === 2 ? 9.5 : 7.8;
+      var tcStartX = tcAreaX + (tcAreaW - (tcDigits - 1) * tcPitchX) / 2;
+
+      var tcColumns = [];
+      var tcBubbles = [];
+      for (var td = 0; td < tcDigits; td++) {
+        var tcx = Number((tcStartX + td * tcPitchX).toFixed(3));
+        tcColumns.push({
+          digitIndex: td,
+          xMm: tcx,
+          boxYmm: digitBoxY,
+          boxWmm: 6.0,
+          boxHmm: digitBoxH
+        });
+        for (var tv = 0; tv <= 9; tv++) {
+          var tcy = Number((digitStartY + tv * digitPitchY).toFixed(3));
+          tcBubbles.push({
+            digitIndex: td,
+            digitValue: tv,
+            xMm: tcx,
+            yMm: tcy,
+            rMm: bubbleRadiusMm,
+            sampleRMm: Number(sampleRadiusMm.toFixed(3))
+          });
+        }
+      }
+      testCodeGrid = {
+        xMm: tcAreaX,
+        yMm: topZoneY,
+        widthMm: tcAreaW,
+        heightMm: topZoneHeight,
+        digits: tcDigits,
+        digitPitchX: tcPitchX,
+        digitPitchY: digitPitchY,
+        startYmm: digitStartY,
+        columns: tcColumns,
+        bubbles: tcBubbles
+      };
+    }
+
+    // ------------------------------------------------------------------------
+    // KOTAK PETUNJUK PENGISIAN (sejajar kanan di x = 179 mm)
+    // ------------------------------------------------------------------------
+    var guideX = cfg.kode_tes_aktif ? (tcAreaX + tcAreaW + 3) : (7 + idAreaW + 3);
+    var guideBox = {
+      xMm: guideX,
+      yMm: topZoneY,
+      widthMm: 179 - guideX,
+      heightMm: topZoneHeight
+    };
+
+    // ------------------------------------------------------------------------
+    // ZONA JAWABAN (y = 83 .. 231 mm dalam frame)
+    // ------------------------------------------------------------------------
+    var ansZoneTop = topZoneBottom + 3; // 83 mm
+    var ansZoneBottom = frameH - 7;     // 231 mm (memberi ruang aman dari penanda bawah)
+    var ansZoneHeight = ansZoneBottom - ansZoneTop; // 148 mm
+
+    var totalQuestions = cfg.jumlah_soal;
+    var numCols = getColumnCount(totalQuestions, cfg.jumlah_kolom);
+    var rowsPerCol = Math.ceil(totalQuestions / numCols);
+
+    var optionsList = cfg.opsi === 'D' ? ['A', 'B', 'C', 'D'] : ['A', 'B', 'C', 'D', 'E'];
+    var numOpts = optionsList.length;
+
+    // Ruang horizontal sejajar dengan zona atas: x = 7 .. 179 mm (172 mm)
+    var ansLeft = 7;
+    var ansRight = 179;
+    var ansTotalW = ansRight - ansLeft; // 172 mm
+
+    var colGap = numCols === 4 ? 3.6 : (numCols === 3 ? 6.0 : (numCols === 2 ? 12.0 : 0));
+    var colWidth;
+    if (numCols === 1) {
+      colWidth = 78.0;
+    } else if (numCols === 2) {
+      colWidth = 66.0;
+    } else {
+      colWidth = (ansTotalW - colGap * (numCols - 1)) / numCols;
+    }
+    var usedTotalW = numCols * colWidth + (numCols - 1) * colGap;
+    var ansStartX = ansLeft + (ansTotalW - usedTotalW) / 2;
+
+    // Header huruf (NO  A B C D E) membutuhkan 6.0 mm di atas baris pertama
+    var colHeaderHeight = 6.0;
+    var availRowsHeight = ansZoneHeight - colHeaderHeight - 2.0;
+    var rowPitchY = Math.min(7.2, availRowsHeight / rowsPerCol);
+
+    // Skala diameter bulatan jawaban secara otomatis jika baris sangat padat (mis. > 25 baris)
+    var ansBubbleDiameterMm = Math.min(bubbleDiameterMm, Math.max(2.6, rowPitchY * 0.80));
+    var ansBubbleRadiusMm = ansBubbleDiameterMm / 2;
+    var ansSampleRadiusMm = ansBubbleRadiusMm * 0.76;
+
+    var firstRowCenterY = ansZoneTop + colHeaderHeight + 1.0 + rowPitchY / 2;
+
+    // Hitung posisi horizontal nomor soal & tiap opsi dalam kolom
+    var numLabelWidth = numCols === 4 ? 6.8 : (numCols === 3 ? 7.2 : (numCols === 2 ? 7.8 : 8.2));
+    var labelToBubbleGap = numCols === 4 ? 1.4 : (numCols === 3 ? 1.8 : 2.2);
+    var bubblePitchX = numCols === 4
+      ? (numOpts === 5 ? 6.35 : 7.5)
+      : (numCols === 3
+        ? (numOpts === 5 ? 8.2 : 9.4)
+        : (numCols === 2
+          ? (numOpts === 5 ? 9.5 : 10.8)
+          : (numOpts === 5 ? 10.5 : 12.0)));
+
+    var columnsMeta = [];
+    var questions = [];
+    var guideLines = [];
+
+    for (var c = 0; c < numCols; c++) {
+      var colX = ansStartX + c * (colWidth + colGap);
+      var bubblesBlockW = (numOpts - 1) * bubblePitchX + ansBubbleDiameterMm;
+      var contentW = numLabelWidth + labelToBubbleGap + bubblesBlockW;
+      var innerPad = Math.max(1.0, (colWidth - contentW) / 2);
+      var numX = colX + innerPad + numLabelWidth - 0.8; // rata kanan nomor soal
+      var numHeaderX = colX + innerPad + numLabelWidth / 2;
+      var firstOptX = colX + innerPad + numLabelWidth + labelToBubbleGap + ansBubbleRadiusMm;
+
+      var optHeaders = [];
+      for (var o = 0; o < numOpts; o++) {
+        optHeaders.push({
+          label: optionsList[o],
+          xMm: Number((firstOptX + o * bubblePitchX).toFixed(3))
+        });
+      }
+
+      var startQ = c * rowsPerCol + 1;
+      var endQ = Math.min(totalQuestions, (c + 1) * rowsPerCol);
+      var colRowCount = Math.max(0, endQ - startQ + 1);
+
+      columnsMeta.push({
+        colIndex: c,
+        xMm: Number(colX.toFixed(3)),
+        yMm: ansZoneTop,
+        widthMm: Number(colWidth.toFixed(3)),
+        heightMm: Number((colHeaderHeight + colRowCount * rowPitchY + 2.0).toFixed(3)),
+        headerHeightMm: colHeaderHeight,
+        headerYmm: Number((ansZoneTop + colHeaderHeight / 2).toFixed(3)),
+        numHeaderXMm: Number(numHeaderX.toFixed(3)),
+        optionHeaders: optHeaders
+      });
+
+      for (var r = 0; r < colRowCount; r++) {
+        var qNum = startQ + r;
+        var qY = Number((firstRowCenterY + r * rowPitchY).toFixed(3));
+        var qOpts = [];
+        for (var oi = 0; oi < numOpts; oi++) {
+          qOpts.push({
+            label: optionsList[oi],
+            xMm: Number((firstOptX + oi * bubblePitchX).toFixed(3)),
+            yMm: qY,
+            rMm: Number(ansBubbleRadiusMm.toFixed(3)),
+            sampleRMm: Number(ansSampleRadiusMm.toFixed(3))
+          });
+        }
+
+        questions.push({
+          number: qNum,
+          colIndex: c,
+          rowIndex: r,
+          colXMm: Number(colX.toFixed(3)),
+          colWidthMm: Number(colWidth.toFixed(3)),
+          labelXMm: Number(numX.toFixed(3)),
+          yMm: qY,
+          options: qOpts
+        });
+
+        // Garis bantu tipis per 5 soal (jika bukan baris terakhir di kolom)
+        if (qNum % 5 === 0 && r < colRowCount - 1) {
+          guideLines.push({
+            x1Mm: Number((colX + 1.2).toFixed(3)),
+            x2Mm: Number((colX + colWidth - 1.2).toFixed(3)),
+            yMm: Number((qY + rowPitchY / 2).toFixed(3))
+          });
+        }
+      }
+    }
+
+    return {
+      version: '1.0',
+      config: cfg,
+      page: page,
+      frame: frame,
+      warp: warp,
+      bubble: {
+        diameterMm: bubbleDiameterMm,
+        radiusMm: bubbleRadiusMm,
+        sampleRadiusMm: Number(sampleRadiusMm.toFixed(3))
+      },
+      idGrid: idGrid,
+      qrBox: qrBox,
+      manualBox: manualBox,
+      testCodeGrid: testCodeGrid,
+      guideBox: guideBox,
+      answerGrid: {
+        xMm: ansLeft,
+        yMm: ansZoneTop,
+        widthMm: ansTotalW,
+        heightMm: ansZoneHeight,
+        totalQuestions: totalQuestions,
+        options: optionsList,
+        numColumns: numCols,
+        rowsPerColumn: rowsPerCol,
+        rowPitchY: Number(rowPitchY.toFixed(3)),
+        bubblePitchX: bubblePitchX,
+        columns: columnsMeta,
+        questions: questions,
+        guideLines: guideLines
+      }
+    };
+  }
+
+  /**
+   * Mengonversi koordinat mm relatif terhadap sudut TL frame menjadi piksel
+   * pada kanvas hasil warp (warp.widthPx x warp.heightPx).
+   */
+  function mmToWarpPx(layout, xMm, yMm) {
+    var scale = layout.warp.pxPerMm;
+    return {
+      x: xMm * scale,
+      y: yMm * scale
+    };
+  }
+
+  var api = {
+    DEFAULT_CONFIG: DEFAULT_CONFIG,
+    normalizeConfig: normalizeConfig,
+    getColumnCount: getColumnCount,
+    computeLayout: computeLayout,
+    mmToWarpPx: mmToWarpPx
+  };
+
+  if (typeof module !== 'undefined' && module.exports) {
+    module.exports = api;
+  }
+  global.LjkLayout = api;
+})(typeof globalThis !== 'undefined' ? globalThis : this);
+
+</script>
+
+  <script src="https://cdn.jsdelivr.net/npm/jsqr@1.4.0/dist/jsQR.min.js"></script>
+  <script async id="opencvScript"
+    src="https://cdn.jsdelivr.net/npm/@techstark/opencv-js@4.9.0-release.2/dist/opencv.js"
+    onerror="loadOpenCvFallback()"></script>
+  <style>
+    :root {
+      --brand: #0e58a6;
+      --brand-dark: #09417d;
+      --bg: #0f172a;
+      --surface: #ffffff;
+      --text: #0f172a;
+      --muted: #64748b;
+      --ok: #16a34a;
+      --warn: #d97706;
+      --err: #dc2626;
+    }
+    * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+    body {
+      margin: 0;
+      font-family: 'Segoe UI', system-ui, -apple-system, Roboto, sans-serif;
+      background: #f1f5f9;
+      color: var(--text);
+      padding-bottom: 84px;
+    }
+
+    .topbar {
+      background: var(--brand);
+      color: #fff;
+      padding: 10px 14px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      position: sticky;
+      top: 0;
+      z-index: 40;
+      box-shadow: 0 2px 8px rgba(0,0,0,0.2);
+    }
+    .topbar-title { font-weight: 700; font-size: 15px; line-height: 1.2; }
+    .topbar-sub { font-size: 11px; opacity: 0.85; }
+    .topbar-links { display: flex; gap: 6px; }
+    .topbar-links a {
+      color: #fff;
+      text-decoration: none;
+      font-size: 12px;
+      font-weight: 600;
+      background: rgba(255,255,255,0.16);
+      padding: 6px 10px;
+      border-radius: 6px;
+    }
+
+    .container {
+      max-width: 680px;
+      margin: 0 auto;
+      padding: 12px;
+    }
+
+    .card {
+      background: var(--surface);
+      border-radius: 12px;
+      padding: 14px;
+      margin-bottom: 12px;
+      box-shadow: 0 1px 4px rgba(15,23,42,0.08);
+      border: 1px solid #e2e8f0;
+    }
+
+    label {
+      display: block;
+      font-size: 12px;
+      font-weight: 700;
+      color: #334155;
+      margin-bottom: 4px;
+    }
+    select, input[type="text"], input[type="password"] {
+      width: 100%;
+      padding: 11px 12px;
+      border: 1.5px solid #cbd5e1;
+      border-radius: 9px;
+      font-size: 15px;
+      background: #fff;
+    }
+    select:focus, input:focus {
+      outline: none;
+      border-color: var(--brand);
+    }
+
+    .row-2 {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 10px;
+    }
+
+    /* Kamera Viewport */
+    .camera-wrap {
+      position: relative;
+      width: 100%;
+      background: #020617;
+      border-radius: 14px;
+      overflow: hidden;
+      aspect-ratio: 3 / 4;
+      max-height: 68vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    #camVideo {
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      display: block;
+    }
+    #overlayCanvas {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      pointer-events: none;
+    }
+    .cam-status {
+      position: absolute;
+      top: 10px;
+      left: 10px;
+      right: 10px;
+      background: rgba(15, 23, 42, 0.82);
+      color: #fff;
+      padding: 8px 12px;
+      border-radius: 10px;
+      font-size: 13px;
+      font-weight: 600;
+      text-align: center;
+      backdrop-filter: blur(4px);
+    }
+    .cam-status.ready { background: rgba(22, 163, 74, 0.9); }
+    .cam-status.warn { background: rgba(217, 119, 6, 0.92); }
+    .cam-status.err { background: rgba(220, 38, 38, 0.92); }
+    .cam-perm-overlay {
+      position: absolute;
+      inset: 0;
+      background: rgba(2, 6, 23, 0.88);
+      color: #f8fafc;
+      display: none;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      text-align: center;
+      padding: 20px;
+      z-index: 6;
+      gap: 10px;
+    }
+    .cam-perm-overlay.show { display: flex; }
+    .cam-perm-icon {
+      width: 54px;
+      height: 54px;
+      border-radius: 50%;
+      background: rgba(14, 88, 166, 0.28);
+      border: 2px solid #38bdf8;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 24px;
+    }
+    .cam-perm-title {
+      font-size: 15px;
+      font-weight: 700;
+      margin: 0;
+    }
+    .cam-perm-desc {
+      font-size: 12.5px;
+      color: #cbd5e1;
+      max-width: 300px;
+      line-height: 1.45;
+      margin: 0;
+    }
+    .scan-line {
+      position: absolute;
+      left: 8%;
+      right: 8%;
+      height: 2px;
+      background: linear-gradient(90deg, transparent, #22c55e, transparent);
+      box-shadow: 0 0 8px #22c55e;
+      top: 12%;
+      opacity: 0;
+      pointer-events: none;
+      z-index: 3;
+    }
+    .scan-line.active {
+      opacity: 0.85;
+      animation: scanSweep 2.4s ease-in-out infinite;
+    }
+    @keyframes scanSweep {
+      0%, 100% { top: 12%; }
+      50% { top: 86%; }
+    }
+
+    .stability-bar-wrap {
+      position: absolute;
+      bottom: 12px;
+      left: 16px;
+      right: 16px;
+      height: 8px;
+      background: rgba(255,255,255,0.25);
+      border-radius: 999px;
+      overflow: hidden;
+    }
+    .stability-bar {
+      height: 100%;
+      width: 0%;
+      background: #22c55e;
+      transition: width 0.08s linear;
+    }
+
+    /* Tombol Besar Mobile-First */
+    .btn {
+      border: none;
+      border-radius: 11px;
+      padding: 13px 16px;
+      font-size: 15px;
+      font-weight: 700;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      min-height: 48px;
+    }
+    .btn-primary { background: var(--brand); color: #fff; }
+    .btn-primary:active { background: var(--brand-dark); }
+    .btn-success { background: #15803d; color: #fff; }
+    .btn-outline { background: #fff; color: var(--brand); border: 1.5px solid var(--brand); }
+    .btn-danger { background: #dc2626; color: #fff; }
+    .btn-muted { background: #e2e8f0; color: #1e293b; }
+    .btn:disabled { opacity: 0.5; cursor: not-allowed; }
+
+    .cam-actions {
+      display: grid;
+      grid-template-columns: 1fr auto auto;
+      gap: 8px;
+      margin-top: 10px;
+    }
+
+    /* Layar Konfirmasi */
+    #confirmView { display: none; }
+    .warped-preview-box {
+      background: #0f172a;
+      border-radius: 10px;
+      padding: 6px;
+      text-align: center;
+    }
+    #warpedCanvas {
+      max-width: 100%;
+      height: auto;
+      border-radius: 6px;
+      display: block;
+      margin: 0 auto;
+    }
+    .legend-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      justify-content: center;
+      margin-top: 8px;
+      font-size: 12px;
+      font-weight: 600;
+    }
+    .dot {
+      display: inline-block;
+      width: 10px;
+      height: 10px;
+      border-radius: 50%;
+      margin-right: 4px;
+    }
+
+    .summary-chips {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 8px;
+      margin: 10px 0;
+    }
+    .chip {
+      padding: 8px;
+      border-radius: 9px;
+      text-align: center;
+      font-weight: 700;
+      font-size: 13px;
+    }
+    .chip-ok { background: #dcfce7; color: #166534; }
+    .chip-err { background: #fee2e2; color: #991b1b; }
+    .chip-empty { background: #f1f5f9; color: #475569; }
+
+    .ans-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(74px, 1fr));
+      gap: 7px;
+      margin-top: 10px;
+    }
+    .ans-pill {
+      border: 1.5px solid #cbd5e1;
+      border-radius: 9px;
+      padding: 8px 4px;
+      text-align: center;
+      font-size: 13px;
+      font-weight: 700;
+      background: #fff;
+      cursor: pointer;
+      user-select: none;
+    }
+    .ans-pill.ok { border-color: #86efac; background: #f0fdf4; color: #166534; }
+    .ans-pill.double, .ans-pill.ragu {
+      border-color: #ef4444;
+      background: #fef2f2;
+      color: #b91c1c;
+      animation: pulseWarn 1.4s infinite;
+    }
+    .ans-pill.empty { border-color: #cbd5e1; background: #f8fafc; color: #64748b; }
+
+    @keyframes pulseWarn {
+      0%, 100% { box-shadow: 0 0 0 0 rgba(220,38,38,0.25); }
+      50% { box-shadow: 0 0 0 4px rgba(220,38,38,0.1); }
+    }
+
+    .sticky-footer {
+      position: fixed;
+      bottom: 0;
+      left: 0;
+      right: 0;
+      background: #fff;
+      border-top: 1px solid #cbd5e1;
+      padding: 10px 12px;
+      display: none;
+      gap: 10px;
+      z-index: 45;
+      box-shadow: 0 -4px 12px rgba(0,0,0,0.08);
+    }
+    .sticky-footer.show { display: flex; }
+
+    /* Modal / Bottom Sheet */
+    .modal-backdrop {
+      position: fixed;
+      inset: 0;
+      background: rgba(15,23,42,0.65);
+      display: none;
+      align-items: center;
+      justify-content: center;
+      z-index: 100;
+      padding: 16px;
+    }
+    .modal-backdrop.show { display: flex; }
+    .modal-card {
+      background: #fff;
+      border-radius: 14px;
+      padding: 18px;
+      width: 100%;
+      max-width: 400px;
+      box-shadow: 0 16px 36px rgba(0,0,0,0.25);
+    }
+    .opt-picker-grid {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 10px;
+      margin-top: 12px;
+    }
+
+    .alert-banner {
+      padding: 10px 12px;
+      border-radius: 9px;
+      font-size: 13px;
+      font-weight: 600;
+      margin-bottom: 10px;
+      display: none;
+    }
+    .alert-banner.show { display: block; }
+    .alert-banner.ok { background: #dcfce7; color: #166534; }
+    .alert-banner.warn { background: #fef3c7; color: #92400e; }
+    .alert-banner.err { background: #fee2e2; color: #991b1b; }
+  </style>
+</head>
+<body>
+
+  <header class="topbar">
+    <div>
+      <div class="topbar-title" id="brandHeader">Scanner LJK — DUA DIMENSI</div>
+      <div class="topbar-sub" id="cvLoadStatus">Memuat mesin pemindai OpenCV...</div>
+    </div>
+    <div class="topbar-links">
+      <a id="navRekap" href="#" target="_blank">Rekap</a>
+      <a id="navKartu" href="#" target="_blank">Kartu</a>
+      <a id="navGen" href="#" target="_blank">Generator</a>
+      <a href="#" onclick="openGasModal();return false;">Server</a>
+    </div>
+  </header>
+
+  <main class="container">
+    <div id="globalToast" class="alert-banner"></div>
+
+    <!-- PILIH TES & PENGAWAS -->
+    <section class="card" id="testSelectCard">
+      <div class="row-2">
+        <div>
+          <label for="testSelect">Pilih Tes / Mapel</label>
+          <select id="testSelect"></select>
+        </div>
+        <div>
+          <label for="operatorName">Nama Pengawas</label>
+          <input type="text" id="operatorName" placeholder="Mis. Pak Budi">
+        </div>
+      </div>
+      <div id="testMismatchWarn" class="alert-banner warn" style="margin-top:8px;margin-bottom:0;"></div>
+    </section>
+
+    <!-- LAYAR KAMERA -->
+    <section id="cameraView">
+      <div class="camera-wrap">
+        <video id="camVideo" playsinline autoplay muted></video>
+        <canvas id="overlayCanvas"></canvas>
+        <div class="scan-line" id="scanLine"></div>
+        <div class="cam-status" id="camStatus">Menyiapkan kamera...</div>
+        <div class="cam-perm-overlay" id="camPermOverlay">
+          <div class="cam-perm-icon">&#128247;</div>
+          <p class="cam-perm-title" id="camPermTitle">Izin Akses Kamera Diperlukan</p>
+          <p class="cam-perm-desc" id="camPermDesc">Tekan tombol di bawah untuk memunculkan izin kamera seperti pemindai barcode.</p>
+          <button type="button" class="btn btn-primary" onclick="requestCameraAccess()" style="min-width:210px;">
+            Izinkan &amp; Aktifkan Kamera
+          </button>
+          <button type="button" class="btn btn-muted" onclick="document.getElementById('fileCaptureInput').click()" style="font-size:12px;padding:8px 14px;">
+            Atau Ambil Foto / Pilih File
+          </button>
+        </div>
+        <div class="stability-bar-wrap">
+          <div class="stability-bar" id="stabilityBar"></div>
+        </div>
+      </div>
+
+      <div class="cam-actions">
+        <button type="button" class="btn btn-primary" id="btnManualCapture" onclick="manualCapture()">
+          Ambil Foto Manual
+        </button>
+        <button type="button" class="btn btn-muted" id="btnTorch" onclick="toggleTorch()" style="display:none;">
+          Flash
+        </button>
+        <label class="btn btn-outline" style="margin:0;cursor:pointer;">
+          Kamera/File
+          <input type="file" id="fileCaptureInput" accept="image/*" capture="environment" style="display:none;">
+        </label>
+      </div>
+      <p style="font-size:12px;color:#475569;text-align:center;margin:8px 0 0;">
+        Pastikan <strong>4 kotak hitam sudut</strong> masuk dalam bingkai panduan. Tahan ±1 detik untuk jepret otomatis.
+      </p>
+    </section>
+
+    <!-- LAYAR KONFIRMASI HASIL SCAN -->
+    <section id="confirmView">
+      <div id="scanNoticeBanner" class="alert-banner warn"></div>
+
+      <!-- IDENTITAS SISWA -->
+      <div class="card">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
+          <strong style="font-size:15px;color:#0e58a6;">Identitas Peserta</strong>
+          <span id="detectedMetaBadge" style="font-size:12px;color:#475569;font-weight:600;"></span>
+        </div>
+
+        <div id="manualPickerBox" style="display:none;margin-bottom:10px;">
+          <label for="siswaSearchInput">Cari / Pilih Siswa (dari sheet SISWA)</label>
+          <input type="text" id="siswaSearchInput" placeholder="Ketik nama atau ID siswa..." oninput="filterSiswaDropdown()" style="margin-bottom:6px;">
+          <select id="siswaSelect" onchange="onSelectSiswaDropdown()"></select>
+        </div>
+
+        <div class="row-2" style="margin-bottom:8px;">
+          <div>
+            <label for="idSiswaInput">ID / No. Peserta</label>
+            <input type="text" id="idSiswaInput" oninput="lookupStudentById()">
+          </div>
+          <div>
+            <label for="kelasInput">Kelas</label>
+            <input type="text" id="kelasInput">
+          </div>
+        </div>
+        <div class="row-2">
+          <div>
+            <label for="namaInput">Nama Siswa</label>
+            <input type="text" id="namaInput" placeholder="Terisi otomatis jika ada di SISWA">
+          </div>
+          <div>
+            <label for="cabangInput">Cabang</label>
+            <input type="text" id="cabangInput">
+          </div>
+        </div>
+      </div>
+
+      <!-- GAMBAR HASIL WARP + OVERLAY -->
+      <div class="card">
+        <strong style="font-size:14px;display:block;margin-bottom:6px;">Pratinjau Hasil Baca (Warp + Overlay)</strong>
+        <div class="warped-preview-box">
+          <canvas id="warpedCanvas"></canvas>
+        </div>
+        <div class="legend-row">
+          <span><span class="dot" style="background:#16a34a;"></span>Terbaca</span>
+          <span><span class="dot" style="background:#dc2626;"></span>Ganda / Ragu</span>
+          <span><span class="dot" style="background:#94a3b8;"></span>Kosong</span>
+        </div>
+      </div>
+
+      <!-- DAFTAR JAWABAN BISA DIEDIT -->
+      <div class="card">
+        <strong style="font-size:15px;color:#0e58a6;">Daftar Jawaban (Ketuk nomor untuk edit)</strong>
+        <div class="summary-chips">
+          <div class="chip chip-ok" id="sumOk">Terbaca: 0</div>
+          <div class="chip chip-err" id="sumWarn">Ganda/Ragu: 0</div>
+          <div class="chip chip-empty" id="sumEmpty">Kosong: 0</div>
+        </div>
+        <div class="ans-grid" id="ansGrid"></div>
+      </div>
+    </section>
+  </main>
+
+  <!-- TOMBOL AKSI KONFIRMASI -->
+  <div class="sticky-footer" id="confirmFooter">
+    <button type="button" class="btn btn-muted" style="flex:1;" onclick="rescan()">Scan Ulang</button>
+    <button type="button" class="btn btn-success" id="btnSaveNext" style="flex:2;" onclick="submitScan('check')">
+      Simpan &amp; Scan Berikutnya
+    </button>
+  </div>
+
+  <!-- MODAL EDIT JAWABAN -->
+  <div class="modal-backdrop" id="editModal">
+    <div class="modal-card">
+      <h3 style="margin:0 0 4px;color:#0e58a6;" id="editModalTitle">Edit Jawaban No. 1</h3>
+      <div id="editModalInfo" style="font-size:12px;color:#475569;"></div>
+      <div class="opt-picker-grid" id="optPickerGrid"></div>
+      <button type="button" class="btn btn-muted" style="width:100%;margin-top:12px;" onclick="closeEditModal()">Tutup</button>
+    </div>
+  </div>
+
+  <!-- MODAL DUPLIKAT -->
+  <div class="modal-backdrop" id="dupModal">
+    <div class="modal-card">
+      <h3 style="margin-top:0;color:#b45309;">Siswa Sudah Pernah Discan</h3>
+      <p id="dupMessage" style="font-size:14px;color:#334155;line-height:1.45;"></p>
+      <div style="display:flex;flex-direction:column;gap:8px;margin-top:14px;">
+        <button type="button" class="btn btn-danger" onclick="resolveDuplicate('overwrite')">Timpa Data Lama</button>
+        <button type="button" class="btn btn-primary" onclick="resolveDuplicate('append')">Simpan sebagai Baris Baru</button>
+        <button type="button" class="btn btn-muted" onclick="resolveDuplicate('cancel')">Batal</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL URL APPS SCRIPT -->
+  <div class="modal-backdrop" id="gasModal">
+    <div class="modal-card">
+      <h3 style="margin-top:0;color:#0e58a6;">Hubungkan ke Google Apps Script</h3>
+      <p style="font-size:13px;color:#475569;line-height:1.45;">Tempel URL Web App Google Apps Script Anda (berakhiran <code>/exec</code>) agar hasil scan tersimpan ke Spreadsheet.</p>
+      <input type="url" id="gasUrlInput" placeholder="https://script.google.com/macros/s/.../exec" style="margin-bottom:10px;width:100%;padding:9px 10px;border:1px solid #cbd5e1;border-radius:8px;">
+      <div id="gasUrlErr" style="color:#b91c1c;font-size:12px;margin-bottom:8px;display:none;"></div>
+      <button class="btn btn-primary" style="width:100%;" onclick="saveGasUrl()">Simpan &amp; Hubungkan</button>
+    </div>
+  </div>
+
+  <!-- MODAL PIN -->
+  <div class="modal-backdrop" id="pinModal">
+    <div class="modal-card">
+      <h3 style="margin-top:0;color:#0e58a6;">Masukkan PIN Scanner</h3>
+      <p style="font-size:13px;color:#475569;">Halaman scanner dilindungi PIN di sheet KONFIGURASI.</p>
+      <input type="password" id="pinInput" placeholder="Masukkan PIN..." style="margin-bottom:10px;">
+      <div id="pinErr" style="color:#b91c1c;font-size:12px;margin-bottom:8px;display:none;"></div>
+      <button class="btn btn-primary" style="width:100%;" onclick="submitPin()">Buka Scanner</button>
+    </div>
+  </div>
+
+  <script>
+    var appState = {
+      pin: '',
+      cvReady: false,
+      config: null,
+      layout: null,
+      tests: [],
+      siswaList: [],
+      stream: null,
+      torchOn: false,
+      detectTimer: null,
+      isProcessing: false,
+      stabilityCount: 0,
+      lastCorners: null,
+      currentScan: null, // hasil baca terakhir yang siap diedit & disimpan
+      editingIndex: -1
+    };
+
+    function loadOpenCvFallback() {
+      var s = document.createElement('script');
+      s.async = true;
+      s.src = 'https://docs.opencv.org/4.8.0/opencv.js';
+      s.onload = initOpenCvWatcher;
+      document.head.appendChild(s);
+    }
+
+    function initOpenCvWatcher() {
+      var statusEl = document.getElementById('cvLoadStatus');
+      var check = function () {
+        if (typeof cv !== 'undefined') {
+          if (cv instanceof Promise) {
+            cv.then(function (resolved) {
+              window.cv = resolved;
+              onCvReady();
+            });
+            return;
+          }
+          if (typeof cv.Mat === 'function') {
+            onCvReady();
+            return;
+          }
+          cv.onRuntimeInitialized = onCvReady;
+          return;
+        }
+        setTimeout(check, 200);
+      };
+      statusEl.textContent = 'Menginisialisasi OpenCV.js...';
+      check();
+    }
+
+    function onCvReady() {
+      appState.cvReady = true;
+      document.getElementById('cvLoadStatus').textContent = 'OpenCV siap • Kamera aktif';
+      startLiveDetectionLoop();
+    }
+
+    document.addEventListener('DOMContentLoaded', function () {
+      var savedOp = localStorage.getItem('ljk_operator_name') || '';
+      document.getElementById('operatorName').value = savedOp;
+      document.getElementById('operatorName').addEventListener('change', function (e) {
+        localStorage.setItem('ljk_operator_name', e.target.value.trim());
+      });
+
+      document.getElementById('fileCaptureInput').addEventListener('change', handleFileCapture);
+      initOpenCvWatcher();
+      loadScannerBootstrap('');
+    });
+
+    function getGasUrl() {
+      var params = new URLSearchParams(window.location.search);
+      var fromParam = params.get('gas');
+      if (fromParam && /^https:\/\/script\.google\.com\//.test(fromParam.trim())) {
+        localStorage.setItem('ljk_gas_url', fromParam.trim());
+        return fromParam.trim();
+      }
+      return (localStorage.getItem('ljk_gas_url') || '').trim();
+    }
+
+    function updateNavLinks(gasUrl) {
+      if (!gasUrl) return;
+      document.getElementById('navRekap').href = gasUrl + '?page=rekap';
+      document.getElementById('navKartu').href = gasUrl + '?page=kartu';
+      document.getElementById('navGen').href = gasUrl + '?page=generator';
+    }
+
+    function openGasModal() {
+      document.getElementById('gasUrlInput').value = getGasUrl();
+      document.getElementById('gasUrlErr').style.display = 'none';
+      document.getElementById('gasModal').classList.add('show');
+    }
+
+    function saveGasUrl() {
+      var val = document.getElementById('gasUrlInput').value.trim();
+      var err = document.getElementById('gasUrlErr');
+      if (!/^https:\/\/script\.google\.com\/macros\/s\/.+\/exec/.test(val)) {
+        err.textContent = 'https://script.google.com/macros/s/AKfycbxfTX72l1f4wiEi3zrjfm23ubFBrR-tK6mqpKhedcSxEcjovnH5T2SgbNbsrcQVnI_6Lg/exec';
+        err.style.display = 'block';
+        return;
+      }
+      localStorage.setItem('ljk_gas_url', val);
+      document.getElementById('gasModal').classList.remove('show');
+      updateNavLinks(val);
+      loadScannerBootstrap(appState.pin);
+    }
+
+    function loadScannerBootstrap(pin) {
+      var gasUrl = getGasUrl();
+      if (!gasUrl) {
+        appState.config = LjkLayout.normalizeConfig({});
+        appState.layout = LjkLayout.computeLayout(appState.config);
+        startCamera();
+        openGasModal();
+        return;
+      }
+      updateNavLinks(gasUrl);
+      fetch(gasUrl + '?api=bootstrap&pin=' + encodeURIComponent(pin || ''))
+        .then(function (r) { return r.json(); })
+        .then(function (res) {
+          if (res.status === 'ERROR') throw new Error(res.message || 'Error server');
+          if (res.locked) {
+            document.getElementById('pinModal').classList.add('show');
+            if (pin) {
+              var err = document.getElementById('pinErr');
+              err.textContent = 'PIN salah, silakan coba lagi.';
+              err.style.display = 'block';
+            }
+            return;
+          }
+          document.getElementById('pinModal').classList.remove('show');
+          appState.config = LjkLayout.normalizeConfig(res.config);
+          appState.layout = LjkLayout.computeLayout(appState.config);
+          appState.tests = res.tests || [];
+          appState.siswaList = res.siswaList || [];
+          document.documentElement.style.setProperty('--brand', appState.config.warna_brand);
+          document.getElementById('brandHeader').textContent = 'Scanner LJK — ' + appState.config.nama_bimbel;
+          populateTestsDropdown();
+          populateSiswaDropdown('');
+          startCamera();
+        })
+        .catch(function (err) {
+          showGlobalToast('Gagal terhubung ke Apps Script: ' + err.message, 'err');
+          appState.config = LjkLayout.normalizeConfig({});
+          appState.layout = LjkLayout.computeLayout(appState.config);
+          startCamera();
+        });
+    }
+
+    function submitPin() {
+      var pin = document.getElementById('pinInput').value;
+      appState.pin = pin;
+      loadScannerBootstrap(pin);
+    }
+
+    function populateTestsDropdown() {
+      var sel = document.getElementById('testSelect');
+      sel.innerHTML = '';
+      if (!appState.tests.length) {
+        var opt = document.createElement('option');
+        opt.value = '';
+        opt.textContent = '(Belum ada tes aktif di sheet KUNCI)';
+        sel.appendChild(opt);
+        return;
+      }
+      appState.tests.forEach(function (t) {
+        var opt = document.createElement('option');
+        opt.value = t.kodeTes;
+        opt.textContent = '[' + t.kodeTes + '] ' + t.namaTes + ' (' + t.jumlahSoal + ' soal)';
+        sel.appendChild(opt);
+      });
+      sel.addEventListener('change', checkSelectedTestCount);
+      checkSelectedTestCount();
+    }
+
+    function getSelectedTest() {
+      var code = document.getElementById('testSelect').value;
+      for (var i = 0; i < appState.tests.length; i++) {
+        if (appState.tests[i].kodeTes === code) return appState.tests[i];
+      }
+      return null;
+    }
+
+    function checkSelectedTestCount() {
+      var t = getSelectedTest();
+      var warn = document.getElementById('testMismatchWarn');
+      if (t && appState.config && t.jumlahSoal > appState.config.jumlah_soal) {
+        warn.textContent = 'Perhatian: Tes ini memiliki ' + t.jumlahSoal + ' soal di sheet KUNCI, melebihi layout LJK saat ini (' + appState.config.jumlah_soal + ' soal).';
+        warn.className = 'alert-banner warn show';
+      } else {
+        warn.className = 'alert-banner';
+      }
+    }
+
+    function populateSiswaDropdown(filterText) {
+      var sel = document.getElementById('siswaSelect');
+      sel.innerHTML = '<option value="">-- Pilih Siswa --</option>';
+      var q = String(filterText || '').trim().toLowerCase();
+      appState.siswaList.forEach(function (s) {
+        if (q && s.nama.toLowerCase().indexOf(q) === -1 && s.id.toLowerCase().indexOf(q) === -1) return;
+        var opt = document.createElement('option');
+        opt.value = s.id;
+        opt.textContent = s.id + ' — ' + s.nama + (s.kelas ? ' (' + s.kelas + ')' : '');
+        sel.appendChild(opt);
+      });
+    }
+
+    function filterSiswaDropdown() {
+      populateSiswaDropdown(document.getElementById('siswaSearchInput').value);
+    }
+
+    function onSelectSiswaDropdown() {
+      var id = document.getElementById('siswaSelect').value;
+      document.getElementById('idSiswaInput').value = id;
+      lookupStudentById();
+    }
+
+    function lookupStudentById() {
+      var id = document.getElementById('idSiswaInput').value.trim();
+      var found = null;
+      for (var i = 0; i < appState.siswaList.length; i++) {
+        if (appState.siswaList[i].id === id) {
+          found = appState.siswaList[i];
+          break;
+        }
+      }
+      if (found) {
+        document.getElementById('namaInput').value = found.nama;
+        document.getElementById('kelasInput').value = found.kelas;
+        document.getElementById('cabangInput').value = found.cabang || (appState.config ? appState.config.cabang : '');
+      }
+    }
+
+    /**
+     * ========================================================================
+     * KAMERA & LIVE DETECTION
+     * ========================================================================
+     */
+    function stopCameraStream() {
+      if (appState.stream) {
+        try {
+          appState.stream.getTracks().forEach(function (t) { t.stop(); });
+        } catch (e) {}
+        appState.stream = null;
+      }
+      var scanLine = document.getElementById('scanLine');
+      if (scanLine) scanLine.classList.remove('active');
+    }
+
+    function showCamPermOverlay(title, desc) {
+      var ov = document.getElementById('camPermOverlay');
+      if (!ov) return;
+      document.getElementById('camPermTitle').textContent = title || 'Izin Akses Kamera Diperlukan';
+      document.getElementById('camPermDesc').textContent = desc || 'Tekan tombol di bawah untuk mengaktifkan kamera.';
+      ov.classList.add('show');
+    }
+
+    function hideCamPermOverlay() {
+      var ov = document.getElementById('camPermOverlay');
+      if (ov) ov.classList.remove('show');
+    }
+
+    function startCamera() {
+      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+        setCamStatus('Browser tidak mendukung kamera langsung. Gunakan tombol "Kamera/File".', 'warn');
+        showCamPermOverlay(
+          'Kamera Langsung Tidak Didukung',
+          'Pastikan halaman dibuka lewat Google Chrome / Safari (HTTPS), atau gunakan tombol Ambil Foto di bawah.'
+        );
+        return;
+      }
+
+      if (navigator.permissions && navigator.permissions.query) {
+        navigator.permissions.query({ name: 'camera' }).then(function (perm) {
+          if (perm.state === 'granted') {
+            requestCameraAccess();
+          } else if (perm.state === 'denied') {
+            setCamStatus('Izin kamera ditolak oleh browser.', 'err');
+            showCamPermOverlay(
+              'Akses Kamera Diblokir',
+              'Klik ikon gembok / pengaturan situs di sebelah URL browser lalu ubah Kamera menjadi "Izinkan", kemudian tekan tombol di bawah.'
+            );
+          } else {
+            // Status 'prompt': coba panggil, dan tampilkan overlay bila browser butuh klik pengguna
+            requestCameraAccess(true);
+          }
+        }).catch(function () {
+          requestCameraAccess(true);
+        });
+      } else {
+        requestCameraAccess(true);
+      }
+    }
+
+    function requestCameraAccess(isAutoAttempt) {
+      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+        showCamPermOverlay('Kamera Tidak Tersedia', 'Buka halaman ini di Google Chrome atau Safari.');
+        return;
+      }
+
+      hideCamPermOverlay();
+      setCamStatus('Meminta izin akses kamera...', '');
+      stopCameraStream();
+
+      var attempts = [
+        { video: { facingMode: { ideal: 'environment' }, width: { ideal: 1280 }, height: { ideal: 720 } }, audio: false },
+        { video: { facingMode: 'environment' }, audio: false },
+        { video: true, audio: false }
+      ];
+
+      function tryGetMedia(idx) {
+        if (idx >= attempts.length) {
+          return Promise.reject(new Error('NoCameraAvailable'));
+        }
+        return navigator.mediaDevices.getUserMedia(attempts[idx]).catch(function (err) {
+          if (err && (err.name === 'OverconstrainedError' || err.name === 'ConstraintNotSatisfiedError' || err.name === 'NotFoundError')) {
+            return tryGetMedia(idx + 1);
+          }
+          throw err;
+        });
+      }
+
+      tryGetMedia(0).then(function (stream) {
+        appState.stream = stream;
+        hideCamPermOverlay();
+        var video = document.getElementById('camVideo');
+        video.setAttribute('playsinline', '');
+        video.setAttribute('autoplay', '');
+        video.muted = true;
+        video.srcObject = stream;
+        var playPromise = video.play();
+        if (playPromise && playPromise.catch) {
+          playPromise.catch(function () {});
+        }
+        video.onloadedmetadata = function () {
+          video.play().catch(function () {});
+          var scanLine = document.getElementById('scanLine');
+          if (scanLine) scanLine.classList.add('active');
+          setCamStatus('Arahkan kamera ke seluruh LJK (4 kotak hitam terlihat).', '');
+          checkTorchSupport(stream);
+          startLiveDetectionLoop();
+        };
+      }).catch(function (err) {
+        var name = err && err.name ? err.name : '';
+        var title = 'Izin Akses Kamera Diperlukan';
+        var desc = 'Tekan tombol di bawah untuk memunculkan dialog izin kamera browser.';
+        if (name === 'NotAllowedError' || name === 'PermissionDeniedError') {
+          if (isAutoAttempt) {
+            title = 'Aktifkan Kamera untuk Scan LJK';
+            desc = 'Browser membutuhkan ketukan tombol untuk memunculkan izin akses kamera.';
+          } else {
+            title = 'Akses Kamera Ditolak';
+            desc = 'Buka pengaturan izin situs (ikon gembok di address bar) dan izinkan Kamera, atau buka link ini langsung di Google Chrome.';
+          }
+          setCamStatus('Izin kamera belum diberikan.', 'warn');
+        } else if (name === 'NotReadableError' || name === 'TrackStartError') {
+          title = 'Kamera Sedang Dipakai';
+          desc = 'Tutup aplikasi kamera lain yang sedang aktif, lalu tekan tombol di bawah untuk mencoba lagi.';
+          setCamStatus('Kamera sedang digunakan aplikasi lain.', 'err');
+        } else if (name === 'SecurityError') {
+          title = 'Akses Dibatasi';
+          desc = 'Buka halaman Scanner langsung di Google Chrome / Safari (bukan di dalam browser WhatsApp/aplikasi lain).';
+          setCamStatus('Gunakan Chrome/Safari untuk akses kamera.', 'err');
+        } else {
+          setCamStatus('Kamera tidak dapat diakses. Gunakan tombol "Kamera/File".', 'err');
+        }
+        showCamPermOverlay(title, desc);
+      });
+    }
+
+    function checkTorchSupport(stream) {
+      try {
+        var track = stream.getVideoTracks()[0];
+        var caps = track && track.getCapabilities ? track.getCapabilities() : {};
+        document.getElementById('btnTorch').style.display = caps.torch ? 'inline-flex' : 'none';
+      } catch (e) {}
+    }
+
+    function toggleTorch() {
+      if (!appState.stream) return;
+      var track = appState.stream.getVideoTracks()[0];
+      if (!track || !track.applyConstraints) return;
+      appState.torchOn = !appState.torchOn;
+      track.applyConstraints({ advanced: [{ torch: appState.torchOn }] }).catch(function () {
+        appState.torchOn = false;
+      });
+      document.getElementById('btnTorch').textContent = appState.torchOn ? 'Flash ON' : 'Flash';
+    }
+
+    function setCamStatus(msg, type) {
+      var el = document.getElementById('camStatus');
+      el.textContent = msg;
+      el.className = 'cam-status' + (type ? ' ' + type : '');
+    }
+
+    var previewCanvas = document.createElement('canvas');
+    var previewCtx = previewCanvas.getContext('2d', { willReadFrequently: true });
+
+    function startLiveDetectionLoop() {
+      if (appState.detectTimer) clearInterval(appState.detectTimer);
+      appState.detectTimer = setInterval(runLiveDetectTick, 130);
+    }
+
+    function stopLiveDetectionLoop() {
+      if (appState.detectTimer) {
+        clearInterval(appState.detectTimer);
+        appState.detectTimer = null;
+      }
+    }
+
+    function runLiveDetectTick() {
+      if (!appState.cvReady || appState.isProcessing) return;
+      if (document.getElementById('confirmView').style.display === 'block') return;
+      var video = document.getElementById('camVideo');
+      if (!video || video.readyState < 2 || !video.videoWidth) return;
+
+      var targetW = 480;
+      var targetH = Math.round(video.videoHeight * (targetW / video.videoWidth));
+      previewCanvas.width = targetW;
+      previewCanvas.height = targetH;
+      previewCtx.drawImage(video, 0, 0, targetW, targetH);
+
+      var overlay = document.getElementById('overlayCanvas');
+      overlay.width = targetW;
+      overlay.height = targetH;
+      var octx = overlay.getContext('2d');
+      drawGuideFrame(octx, targetW, targetH);
+
+      var mat = cv.imread(previewCanvas);
+      try {
+        var det = detectFourCorners(mat);
+        if (det.meanBrightness < 50) {
+          appState.stabilityCount = 0;
+          updateStabilityBar(0);
+          setCamStatus('Cahaya kurang terang — nyalakan lampu atau Flash.', 'warn');
+          return;
+        }
+        if (!det.ok) {
+          appState.stabilityCount = 0;
+          updateStabilityBar(0);
+          setCamStatus(det.message, det.severity || '');
+          return;
+        }
+
+        // Gambar kotak hijau real-time pada 4 penanda sudut
+        drawDetectedQuad(octx, det.corners);
+
+        // Cek kestabilan posisi antar frame
+        if (isCornersStable(appState.lastCorners, det.corners, targetW * 0.035)) {
+          appState.stabilityCount++;
+        } else {
+          appState.stabilityCount = 1;
+        }
+        appState.lastCorners = det.corners;
+
+        var pct = Math.min(100, Math.round((appState.stabilityCount / 7) * 100));
+        updateStabilityBar(pct);
+        setCamStatus('4 penanda terdeteksi! Tahan stabil... (' + pct + '%)', 'ready');
+
+        if (appState.stabilityCount >= 7) {
+          appState.stabilityCount = 0;
+          updateStabilityBar(0);
+          captureFromVideo();
+        }
+      } catch (e) {
+        // Abaikan error sementara per frame
+      } finally {
+        mat.delete();
+      }
+    }
+
+    function updateStabilityBar(pct) {
+      document.getElementById('stabilityBar').style.width = pct + '%';
+    }
+
+    function drawGuideFrame(ctx, w, h) {
+      ctx.clearRect(0, 0, w, h);
+      var aspect = 186 / 238;
+      var gh = h * 0.82;
+      var gw = gh * aspect;
+      if (gw > w * 0.88) {
+        gw = w * 0.88;
+        gh = gw / aspect;
+      }
+      var gx = (w - gw) / 2;
+      var gy = (h - gh) / 2;
+
+      ctx.fillStyle = 'rgba(2, 6, 23, 0.32)';
+      ctx.fillRect(0, 0, w, gy);
+      ctx.fillRect(0, gy + gh, w, h - (gy + gh));
+      ctx.fillRect(0, gy, gx, gh);
+      ctx.fillRect(gx + gw, gy, w - (gx + gw), gh);
+
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.8)';
+      ctx.lineWidth = 2.5;
+      var bl = 22;
+      // TL, TR, BR, BL siku panduan
+      ctx.beginPath();
+      ctx.moveTo(gx, gy + bl); ctx.lineTo(gx, gy); ctx.lineTo(gx + bl, gy);
+      ctx.moveTo(gx + gw - bl, gy); ctx.lineTo(gx + gw, gy); ctx.lineTo(gx + gw, gy + bl);
+      ctx.moveTo(gx + gw, gy + gh - bl); ctx.lineTo(gx + gw, gy + gh); ctx.lineTo(gx + gw - bl, gy + gh);
+      ctx.moveTo(gx + bl, gy + gh); ctx.lineTo(gx, gy + gh); ctx.lineTo(gx, gy + gh - bl);
+      ctx.stroke();
+    }
+
+    function drawDetectedQuad(ctx, c) {
+      ctx.strokeStyle = '#22c55e';
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.moveTo(c[0].x, c[0].y);
+      ctx.lineTo(c[1].x, c[1].y);
+      ctx.lineTo(c[2].x, c[2].y);
+      ctx.lineTo(c[3].x, c[3].y);
+      ctx.closePath();
+      ctx.stroke();
+
+      c.forEach(function (pt) {
+        ctx.fillStyle = '#22c55e';
+        ctx.beginPath();
+        ctx.arc(pt.x, pt.y, 6, 0, Math.PI * 2);
+        ctx.fill();
+      });
+    }
+
+    function isCornersStable(prev, curr, maxDistPx) {
+      if (!prev || !curr || prev.length !== 4 || curr.length !== 4) return false;
+      for (var i = 0; i < 4; i++) {
+        var dx = prev[i].x - curr[i].x;
+        var dy = prev[i].y - curr[i].y;
+        if (Math.hypot(dx, dy) > maxDistPx) return false;
+      }
+      return true;
+    }
+
+    /**
+     * ========================================================================
+     * ALGORITMA DETEKSI 4 PENANDA SUDUT (OpenCV.js)
+     * ========================================================================
+     */
+    function detectFourCorners(rgbaMat) {
+      var w = rgbaMat.cols;
+      var h = rgbaMat.rows;
+      var imgArea = w * h;
+
+      var gray = new cv.Mat();
+      var blur = new cv.Mat();
+      var bin = new cv.Mat();
+      var contours = new cv.MatVector();
+      var hierarchy = new cv.Mat();
+
+      try {
+        cv.cvtColor(rgbaMat, gray, cv.COLOR_RGBA2GRAY);
+        var meanBrightness = cv.mean(gray)[0];
+
+        cv.GaussianBlur(gray, blur, new cv.Size(5, 5), 0);
+        var block = Math.max(15, Math.round(w * 0.05) | 1);
+        cv.adaptiveThreshold(blur, bin, 255, cv.ADAPTIVE_THRESH_GAUSSIAN_C, cv.THRESH_BINARY_INV, block, 10);
+        cv.findContours(bin, contours, hierarchy, cv.RETR_LIST, cv.CHAIN_APPROX_SIMPLE);
+
+        var minArea = imgArea * 0.00022;
+        var maxArea = imgArea * 0.028;
+        var candidates = [];
+
+        for (var i = 0; i < contours.size(); i++) {
+          var cnt = contours.get(i);
+          var approx = new cv.Mat();
+          try {
+            var area = cv.contourArea(cnt);
+            if (area < minArea || area > maxArea) continue;
+
+            var peri = cv.arcLength(cnt, true);
+            cv.approxPolyDP(cnt, approx, 0.045 * peri, true);
+            if (approx.rows !== 4 || !cv.isContourConvex(approx)) continue;
+
+            var rect = cv.boundingRect(cnt);
+            var aspect = rect.width / Math.max(1, rect.height);
+            if (aspect < 0.55 || aspect > 1.8) continue;
+
+            var fill = area / Math.max(1, rect.width * rect.height);
+            if (fill < 0.66) continue;
+
+            var m = cv.moments(cnt);
+            if (m.m00 === 0) continue;
+            var cx = m.m10 / m.m00;
+            var cy = m.m01 / m.m00;
+
+            candidates.push({ x: cx, y: cy, area: area });
+          } finally {
+            approx.delete();
+            cnt.delete();
+          }
+        }
+
+        // Deduplikasi kandidat yang terlalu berdekatan
+        candidates.sort(function (a, b) { return b.area - a.area; });
+        var unique = [];
+        for (var u = 0; u < candidates.length; u++) {
+          var dup = false;
+          for (var v = 0; v < unique.length; v++) {
+            if (Math.hypot(candidates[u].x - unique[v].x, candidates[u].y - unique[v].y) < w * 0.03) {
+              dup = true;
+              break;
+            }
+          }
+          if (!dup) unique.push(candidates[u]);
+          if (unique.length >= 10) break;
+        }
+
+        if (unique.length < 4) {
+          return {
+            ok: false,
+            meanBrightness: meanBrightness,
+            message: '4 penanda sudut belum terlihat lengkap (' + unique.length + '/4).'
+          };
+        }
+
+        // Cari 4 kombinasi terbaik yang membentuk persegi panjang LJK yang konsisten
+        var best = null;
+        var bestScore = -1;
+        var lastError = '';
+
+        for (var a = 0; a < unique.length; a++) {
+          for (var b = a + 1; b < unique.length; b++) {
+            for (var c = b + 1; c < unique.length; c++) {
+              for (var d = c + 1; d < unique.length; d++) {
+                var pts = [unique[a], unique[b], unique[c], unique[d]];
+                var minA = Math.min(pts[0].area, pts[1].area, pts[2].area, pts[3].area);
+                var maxA = Math.max(pts[0].area, pts[1].area, pts[2].area, pts[3].area);
+                if (maxA / minA > 2.3) continue;
+
+                var ordered = orderQuadClockwise(pts);
+                if (!ordered) continue;
+
+                var topW = Math.hypot(ordered[1].x - ordered[0].x, ordered[1].y - ordered[0].y);
+                var botW = Math.hypot(ordered[2].x - ordered[3].x, ordered[2].y - ordered[3].y);
+                var leftH = Math.hypot(ordered[3].x - ordered[0].x, ordered[3].y - ordered[0].y);
+                var rightH = Math.hypot(ordered[2].x - ordered[1].x, ordered[2].y - ordered[1].y);
+
+                var avgW = (topW + botW) / 2;
+                var avgH = (leftH + rightH) / 2;
+                if (avgW < w * 0.15 || avgH < h * 0.15) continue;
+
+                var qArea = quadArea(ordered);
+                if (qArea < imgArea * 0.14) continue;
+
+                // Cek kemiringan perspektif ekstrem
+                var wRatio = Math.max(topW, botW) / Math.max(1, Math.min(topW, botW));
+                var hRatio = Math.max(leftH, rightH) / Math.max(1, Math.min(leftH, rightH));
+                if (wRatio > 1.45 || hRatio > 1.45) {
+                  lastError = 'Kertas terlalu miring — sejajarkan kamera di atas LJK.';
+                  continue;
+                }
+
+                // Cek posisi portrait (186:238 ~ 0.78)
+                var quadAspect = avgW / Math.max(1, avgH);
+                if (quadAspect > 1.12) {
+                  lastError = 'Posisi LJK miring 90° — arahkan kamera secara tegak (portrait).';
+                  continue;
+                }
+                if (quadAspect < 0.48) continue;
+
+                var score = qArea * Math.pow(minA / maxA, 2);
+                if (score > bestScore) {
+                  bestScore = score;
+                  best = ordered;
+                }
+              }
+            }
+          }
+        }
+
+        if (!best) {
+          return {
+            ok: false,
+            meanBrightness: meanBrightness,
+            message: lastError || 'Posisikan 4 kotak hitam sudut tepat di dalam bingkai.',
+            severity: lastError ? 'warn' : ''
+          };
+        }
+
+        return { ok: true, meanBrightness: meanBrightness, corners: best };
+      } finally {
+        gray.delete();
+        blur.delete();
+        bin.delete();
+        contours.delete();
+        hierarchy.delete();
+      }
+    }
+
+    /**
+     * Mengurutkan 4 titik menjadi [TL, TR, BR, BL] berdasarkan jumlah dan selisih koordinat.
+     */
+    function orderQuadClockwise(pts) {
+      var tl = pts.slice().sort(function (p, q) { return (p.x + p.y) - (q.x + q.y); })[0];
+      var br = pts.slice().sort(function (p, q) { return (q.x + q.y) - (p.x + p.y); })[0];
+      var tr = pts.slice().sort(function (p, q) { return (p.y - p.x) - (q.y - q.x); })[0];
+      var bl = pts.slice().sort(function (p, q) { return (q.y - q.x) - (p.y - p.x); })[0];
+
+      var set = new Set([tl, tr, br, bl]);
+      if (set.size !== 4) return null;
+      return [tl, tr, br, bl];
+    }
+
+    function quadArea(q) {
+      return 0.5 * Math.abs(
+        q[0].x * q[1].y - q[1].x * q[0].y +
+        q[1].x * q[2].y - q[2].x * q[1].y +
+        q[2].x * q[3].y - q[3].x * q[2].y +
+        q[3].x * q[0].y - q[0].x * q[3].y
+      );
+    }
+
+    /**
+     * ========================================================================
+     * PENGAMBILAN GAMBAR & PEMBACAAN OMR
+     * ========================================================================
+     */
+    function manualCapture() {
+      captureFromVideo();
+    }
+
+    function captureFromVideo() {
+      if (!appState.cvReady) {
+        showGlobalToast('OpenCV belum selesai dimuat. Tunggu beberapa detik.', 'warn');
+        return;
+      }
+      var video = document.getElementById('camVideo');
+      if (!video || !video.videoWidth) {
+        showGlobalToast('Kamera belum siap. Gunakan tombol Kamera/File jika bermasalah.', 'err');
+        return;
+      }
+      var cap = document.createElement('canvas');
+      var maxW = 1280;
+      var scale = Math.min(1, maxW / video.videoWidth);
+      cap.width = Math.round(video.videoWidth * scale);
+      cap.height = Math.round(video.videoHeight * scale);
+      cap.getContext('2d').drawImage(video, 0, 0, cap.width, cap.height);
+      processCapturedCanvas(cap);
+    }
+
+    function handleFileCapture(evt) {
+      var file = evt.target.files && evt.target.files[0];
+      evt.target.value = '';
+      if (!file) return;
+      if (!appState.cvReady) {
+        showGlobalToast('OpenCV belum selesai dimuat. Coba sebentar lagi.', 'warn');
+        return;
+      }
+      var reader = new FileReader();
+      reader.onload = function (e) {
+        var img = new Image();
+        img.onload = function () {
+          var cap = document.createElement('canvas');
+          var maxW = 1400;
+          var scale = Math.min(1, maxW / Math.max(img.width, img.height));
+          cap.width = Math.round(img.width * scale);
+          cap.height = Math.round(img.height * scale);
+          cap.getContext('2d').drawImage(img, 0, 0, cap.width, cap.height);
+          processCapturedCanvas(cap);
+        };
+        img.src = e.target.result;
+      };
+      reader.readAsDataURL(file);
+    }
+
+    function processCapturedCanvas(srcCanvas) {
+      appState.isProcessing = true;
+      setCamStatus('Memproses gambar LJK...', 'ready');
+
+      var srcMat = cv.imread(srcCanvas);
+      try {
+        var det = detectFourCorners(srcMat);
+        if (!det.ok) {
+          showGlobalToast(det.message + ' Coba ambil ulang dengan cahaya cukup.', 'err');
+          appState.isProcessing = false;
+          return;
+        }
+
+        var layout = appState.layout;
+        var warpW = layout.warp.widthPx;
+        var warpH = layout.warp.heightPx;
+
+        var srcPts = cv.matFromArray(4, 1, cv.CV_32FC2, [
+          det.corners[0].x, det.corners[0].y,
+          det.corners[1].x, det.corners[1].y,
+          det.corners[2].x, det.corners[2].y,
+          det.corners[3].x, det.corners[3].y
+        ]);
+        var dstPts = cv.matFromArray(4, 1, cv.CV_32FC2, [
+          0, 0,
+          warpW, 0,
+          warpW, warpH,
+          0, warpH
+        ]);
+
+        var M = cv.getPerspectiveTransform(srcPts, dstPts);
+        var warpedRgba = new cv.Mat();
+        var warpedGray = new cv.Mat();
+        var bg = new cv.Mat();
+        var normGray = new cv.Mat();
+        var warpedBin = new cv.Mat();
+
+        try {
+          cv.warpPerspective(srcMat, warpedRgba, M, new cv.Size(warpW, warpH));
+          cv.cvtColor(warpedRgba, warpedGray, cv.COLOR_RGBA2GRAY);
+
+          // Normalisasi pencahayaan agar bayangan/lampu redup tidak merusak ambang baca
+          try {
+            cv.GaussianBlur(warpedGray, bg, new cv.Size(91, 91), 0);
+            cv.divide(warpedGray, bg, normGray, 255, -1);
+            cv.threshold(normGray, warpedBin, 168, 255, cv.THRESH_BINARY_INV);
+          } catch (divErr) {
+            cv.adaptiveThreshold(warpedGray, warpedBin, 255, cv.ADAPTIVE_THRESH_GAUSSIAN_C, cv.THRESH_BINARY_INV, 101, 26);
+          }
+
+          // Cek orientasi menggunakan penanda orientasi 5x5 mm
+          var oriResult = checkAndFixOrientation(layout, warpedBin, warpedRgba);
+          if (!oriResult.valid) {
+            showGlobalToast(oriResult.message, 'err');
+            appState.isProcessing = false;
+            return;
+          }
+
+          // Evaluasi seluruh elemen berdasarkan JSON layout
+          var evaluation = evaluateOmrFromBinary(layout, warpedBin, warpedRgba);
+          evaluation.wasFlipped = oriResult.flipped;
+
+          // Tampilkan layar konfirmasi & overlay
+          showConfirmScreen(evaluation, warpedRgba);
+        } finally {
+          srcPts.delete();
+          dstPts.delete();
+          M.delete();
+          warpedRgba.delete();
+          warpedGray.delete();
+          bg.delete();
+          normGray.delete();
+          warpedBin.delete();
+        }
+      } catch (err) {
+        showGlobalToast('Gagal membaca LJK: ' + err.message, 'err');
+      } finally {
+        srcMat.delete();
+        appState.isProcessing = false;
+      }
+    }
+
+    /**
+     * Menghitung persentase piksel putih (255 pada citra biner terbalik) di dalam lingkaran.
+     */
+    function measureCircleDarkRatio(binMat, cx, cy, rPx) {
+      var x0 = Math.max(0, Math.floor(cx - rPx));
+      var y0 = Math.max(0, Math.floor(cy - rPx));
+      var x1 = Math.min(binMat.cols - 1, Math.ceil(cx + rPx));
+      var y1 = Math.min(binMat.rows - 1, Math.ceil(cy + rPx));
+      var r2 = rPx * rPx;
+      var total = 0;
+      var dark = 0;
+      var data = binMat.data;
+      var cols = binMat.cols;
+
+      for (var y = y0; y <= y1; y++) {
+        var dy = y - cy;
+        var rowOffset = y * cols;
+        for (var x = x0; x <= x1; x++) {
+          var dx = x - cx;
+          if (dx * dx + dy * dy <= r2) {
+            total++;
+            if (data[rowOffset + x] > 127) dark++;
+          }
+        }
+      }
+      return total > 0 ? (dark / total) * 100 : 0;
+    }
+
+    function measureSquareDarkRatio(binMat, cx, cy, halfSidePx) {
+      var x0 = Math.max(0, Math.floor(cx - halfSidePx));
+      var y0 = Math.max(0, Math.floor(cy - halfSidePx));
+      var x1 = Math.min(binMat.cols - 1, Math.ceil(cx + halfSidePx));
+      var y1 = Math.min(binMat.rows - 1, Math.ceil(cy + halfSidePx));
+      var total = 0;
+      var dark = 0;
+      var data = binMat.data;
+      var cols = binMat.cols;
+
+      for (var y = y0; y <= y1; y++) {
+        var rowOffset = y * cols;
+        for (var x = x0; x <= x1; x++) {
+          total++;
+          if (data[rowOffset + x] > 127) dark++;
+        }
+      }
+      return total > 0 ? (dark / total) * 100 : 0;
+    }
+
+    function checkAndFixOrientation(layout, binMat, rgbaMat) {
+      var s = layout.warp.pxPerMm;
+      var zones = layout.frame.orientationZones;
+      var half = (zones.TL.sizeMm * s) * 0.38;
+
+      var rTL = measureSquareDarkRatio(binMat, zones.TL.xMm * s, zones.TL.yMm * s, half);
+      var rBR = measureSquareDarkRatio(binMat, zones.BR.xMm * s, zones.BR.yMm * s, half);
+      var rTR = measureSquareDarkRatio(binMat, zones.TR.xMm * s, zones.TR.yMm * s, half);
+      var rBL = measureSquareDarkRatio(binMat, zones.BL.xMm * s, zones.BL.yMm * s, half);
+
+      if (rTL >= 45 && rBR < 28) {
+        return { valid: true, flipped: false };
+      }
+      if (rBR >= 45 && rTL < 28) {
+        cv.rotate(binMat, binMat, cv.ROTATE_180);
+        cv.rotate(rgbaMat, rgbaMat, cv.ROTATE_180);
+        return { valid: true, flipped: true };
+      }
+      if (rTR >= 45 || rBL >= 45) {
+        return { valid: false, message: 'Orientasi penanda tidak sesuai (kertas mungkin miring/terbalik arah).' };
+      }
+      return { valid: false, message: 'Penanda orientasi tidak terbaca jelas. Pastikan pencahayaan merata dan sudut bersih.' };
+    }
+
+    function readDigitGrid(layout, binMat, grid) {
+      var s = layout.warp.pxPerMm;
+      var atas = layout.config.ambang_atas;
+      var bawah = layout.config.ambang_bawah;
+      var byCol = [];
+      for (var d = 0; d < grid.digits; d++) byCol.push([]);
+
+      grid.bubbles.forEach(function (b) {
+        var ratio = measureCircleDarkRatio(binMat, b.xMm * s, b.yMm * s, b.sampleRMm * s);
+        byCol[b.digitIndex].push({ val: b.digitValue, ratio: ratio, bubble: b });
+      });
+
+      var digitsStr = '';
+      var overlays = [];
+      for (var c = 0; c < grid.digits; c++) {
+        var col = byCol[c].slice().sort(function (a, b) { return b.ratio - a.ratio; });
+        var top = col[0];
+        var second = col[1];
+        if (top && top.ratio >= atas && (!second || second.ratio < atas)) {
+          digitsStr += String(top.val);
+          overlays.push({ xMm: top.bubble.xMm, yMm: top.bubble.yMm, rMm: top.bubble.rMm, color: '#16a34a' });
+        } else if (top && top.ratio >= bawah) {
+          digitsStr += '?';
+          overlays.push({ xMm: top.bubble.xMm, yMm: top.bubble.yMm, rMm: top.bubble.rMm, color: '#dc2626' });
+        } else {
+          digitsStr += '';
+        }
+      }
+      return { value: digitsStr, overlays: overlays };
+    }
+
+    function evaluateOmrFromBinary(layout, binMat, rgbaMat) {
+      var s = layout.warp.pxPerMm;
+      var atas = layout.config.ambang_atas;
+      var bawah = layout.config.ambang_bawah;
+
+      var idSiswa = '';
+      var detectedKodeTes = '';
+      var idOverlays = [];
+
+      if (layout.idGrid) {
+        var idRes = readDigitGrid(layout, binMat, layout.idGrid);
+        idSiswa = idRes.value.replace(/\?/g, '');
+        idOverlays = idOverlays.concat(idRes.overlays);
+      } else if (layout.qrBox && typeof jsQR !== 'undefined') {
+        var qb = layout.qrBox;
+        var x = Math.max(0, Math.floor((qb.qrXmm - 2) * s));
+        var y = Math.max(0, Math.floor((qb.qrYmm - 2) * s));
+        var w = Math.min(rgbaMat.cols - x, Math.ceil((qb.qrSizeMm + 4) * s));
+        var h = Math.min(rgbaMat.rows - y, Math.ceil((qb.qrSizeMm + 4) * s));
+        var roi = rgbaMat.roi(new cv.Rect(x, y, w, h));
+        var roiCont = new cv.Mat();
+        try {
+          roi.copyTo(roiCont);
+          var qrData = new Uint8ClampedArray(roiCont.data);
+          var code = jsQR(qrData, w, h);
+          if (code && code.data) {
+            var parts = code.data.split('|');
+            if (parts.length >= 2 && parts[0] === 'DD') {
+              idSiswa = parts[1] || '';
+              detectedKodeTes = parts[2] || '';
+            } else {
+              idSiswa = code.data;
+            }
+          }
+        } finally {
+          roiCont.delete();
+          roi.delete();
+        }
+      }
+
+      if (layout.testCodeGrid) {
+        var tcRes = readDigitGrid(layout, binMat, layout.testCodeGrid);
+        if (tcRes.value && tcRes.value.indexOf('?') === -1) {
+          detectedKodeTes = tcRes.value;
+        }
+        idOverlays = idOverlays.concat(tcRes.overlays);
+      }
+
+      // Evaluasi soal jawaban
+      var selectedTest = getSelectedTest();
+      var activeQuestionCount = selectedTest
+        ? Math.min(selectedTest.jumlahSoal, layout.answerGrid.totalQuestions)
+        : layout.answerGrid.totalQuestions;
+
+      var questionsRes = [];
+      for (var i = 0; i < activeQuestionCount; i++) {
+        var q = layout.answerGrid.questions[i];
+        var filled = [];
+        var doubtful = [];
+        var ratios = [];
+
+        q.options.forEach(function (opt) {
+          var ratio = measureCircleDarkRatio(binMat, opt.xMm * s, opt.yMm * s, opt.sampleRMm * s);
+          ratios.push({ label: opt.label, ratio: Math.round(ratio), opt: opt });
+          if (ratio >= atas) {
+            filled.push({ label: opt.label, ratio: ratio, opt: opt });
+          } else if (ratio >= bawah) {
+            doubtful.push({ label: opt.label, ratio: ratio, opt: opt });
+          }
+        });
+
+        var status = 'empty';
+        var answer = '';
+        var detail = '';
+
+        if (filled.length >= 2) {
+          status = 'double';
+          answer = '?';
+          detail = 'Ganda: ' + filled.map(function (f) { return f.label + ' (' + Math.round(f.ratio) + '%)'; }).join(', ');
+        } else if (filled.length === 1 && doubtful.length >= 1) {
+          status = 'ragu';
+          answer = filled[0].label;
+          detail = 'Terisi ' + filled[0].label + ' + bekas/ragu di ' + doubtful.map(function (d) { return d.label; }).join(', ');
+        } else if (filled.length === 1) {
+          status = 'ok';
+          answer = filled[0].label;
+          detail = 'Terbaca ' + filled[0].label + ' (' + Math.round(filled[0].ratio) + '%)';
+        } else if (doubtful.length >= 1) {
+          status = 'ragu';
+          answer = '?';
+          detail = 'Kurang pekat/ragu: ' + doubtful.map(function (d) { return d.label + ' (' + Math.round(d.ratio) + '%)'; }).join(', ');
+        }
+
+        questionsRes.push({
+          number: q.number,
+          status: status,
+          answer: answer,
+          detail: detail,
+          ratios: ratios,
+          options: q.options
+        });
+      }
+
+      return {
+        idSiswa: idSiswa,
+        detectedKodeTes: detectedKodeTes,
+        idOverlays: idOverlays,
+        questions: questionsRes
+      };
+    }
+
+    /**
+     * ========================================================================
+     * LAYAR KONFIRMASI & EDIT
+     * ========================================================================
+     */
+    function showConfirmScreen(evaluation, warpedRgba) {
+      appState.currentScan = evaluation;
+
+      // Gambar hasil warp ke canvas konfirmasi lalu beri overlay warna
+      var wc = document.getElementById('warpedCanvas');
+      cv.imshow(wc, warpedRgba);
+      drawConfirmOverlays(wc, evaluation);
+
+      // Identitas
+      var mode = appState.config.mode_identitas;
+      document.getElementById('manualPickerBox').style.display = mode === 'manual' ? 'block' : 'none';
+      document.getElementById('idSiswaInput').value = evaluation.idSiswa || '';
+      document.getElementById('namaInput').value = '';
+      document.getElementById('kelasInput').value = '';
+      document.getElementById('cabangInput').value = appState.config.cabang || '';
+      if (evaluation.idSiswa) {
+        lookupStudentById();
+      }
+
+      var metaParts = [];
+      if (evaluation.detectedKodeTes) metaParts.push('Kode Tes terbaca: ' + evaluation.detectedKodeTes);
+      if (evaluation.wasFlipped) metaParts.push('Otomatis diputar 180°');
+      document.getElementById('detectedMetaBadge').textContent = metaParts.join(' • ');
+
+      var notice = document.getElementById('scanNoticeBanner');
+      var selTest = getSelectedTest();
+      if (evaluation.detectedKodeTes && selTest && evaluation.detectedKodeTes !== selTest.kodeTes) {
+        notice.textContent = 'Kode Tes pada kertas (' + evaluation.detectedKodeTes + ') berbeda dengan dropdown (' + selTest.kodeTes + '). Periksa kembali sebelum menyimpan.';
+        notice.className = 'alert-banner warn show';
+      } else if (evaluation.wasFlipped) {
+        notice.textContent = 'Kertas terdeteksi terbalik dan telah diputar 180° otomatis.';
+        notice.className = 'alert-banner ok show';
+      } else {
+        notice.className = 'alert-banner';
+      }
+
+      renderAnswerPills();
+
+      document.getElementById('cameraView').style.display = 'none';
+      document.getElementById('confirmView').style.display = 'block';
+      document.getElementById('confirmFooter').classList.add('show');
+      window.scrollTo(0, 0);
+    }
+
+    function drawConfirmOverlays(canvas, evaluation) {
+      var ctx = canvas.getContext('2d');
+      var s = appState.layout.warp.pxPerMm;
+
+      // Overlay identitas & kode tes
+      evaluation.idOverlays.forEach(function (ov) {
+        ctx.strokeStyle = ov.color;
+        ctx.lineWidth = 3;
+        ctx.beginPath();
+        ctx.arc(ov.xMm * s, ov.yMm * s, ov.rMm * s * 1.1, 0, Math.PI * 2);
+        ctx.stroke();
+      });
+
+      // Overlay setiap baris jawaban
+      evaluation.questions.forEach(function (q) {
+        var color = q.status === 'ok' ? '#16a34a' : (q.status === 'empty' ? '#94a3b8' : '#dc2626');
+        q.options.forEach(function (opt) {
+          var isSelected = (q.answer === opt.label);
+          if (q.status === 'ok' && isSelected) {
+            ctx.strokeStyle = '#16a34a';
+            ctx.fillStyle = 'rgba(22, 163, 74, 0.25)';
+            ctx.lineWidth = 3;
+            ctx.beginPath();
+            ctx.arc(opt.xMm * s, opt.yMm * s, opt.rMm * s * 1.1, 0, Math.PI * 2);
+            ctx.fill();
+            ctx.stroke();
+          } else if (q.status === 'double' || q.status === 'ragu') {
+            var rMatch = q.ratios.find(function (x) { return x.label === opt.label; });
+            if (rMatch && rMatch.ratio >= appState.config.ambang_bawah) {
+              ctx.strokeStyle = '#dc2626';
+              ctx.fillStyle = 'rgba(220, 38, 38, 0.28)';
+              ctx.lineWidth = 3;
+              ctx.beginPath();
+              ctx.arc(opt.xMm * s, opt.yMm * s, opt.rMm * s * 1.15, 0, Math.PI * 2);
+              ctx.fill();
+              ctx.stroke();
+            }
+          } else if (q.status === 'empty') {
+            ctx.strokeStyle = 'rgba(148, 163, 184, 0.65)';
+            ctx.lineWidth = 1.2;
+            ctx.beginPath();
+            ctx.arc(opt.xMm * s, opt.yMm * s, opt.rMm * s, 0, Math.PI * 2);
+            ctx.stroke();
+          }
+        });
+      });
+    }
+
+    function renderAnswerPills() {
+      var list = appState.currentScan.questions;
+      var okCount = 0, warnCount = 0, emptyCount = 0;
+      var grid = document.getElementById('ansGrid');
+      grid.innerHTML = '';
+
+      list.forEach(function (q, idx) {
+        if (q.status === 'ok') okCount++;
+        else if (q.status === 'empty') emptyCount++;
+        else warnCount++;
+
+        var pill = document.createElement('button');
+        pill.type = 'button';
+        pill.className = 'ans-pill ' + q.status;
+        var label = q.answer === '?' ? 'GANDA/RAGU' : (q.answer || '-');
+        pill.innerHTML = '<div style="font-size:11px;opacity:0.75;">No. ' + q.number + '</div><div>' + label + '</div>';
+        pill.onclick = function () { openEditModal(idx); };
+        grid.appendChild(pill);
+      });
+
+      document.getElementById('sumOk').textContent = 'Terbaca: ' + okCount;
+      document.getElementById('sumWarn').textContent = 'Ganda/Ragu: ' + warnCount;
+      document.getElementById('sumEmpty').textContent = 'Kosong: ' + emptyCount;
+    }
+
+    function openEditModal(qIdx) {
+      appState.editingIndex = qIdx;
+      var q = appState.currentScan.questions[qIdx];
+      document.getElementById('editModalTitle').textContent = 'Edit Jawaban No. ' + q.number;
+      document.getElementById('editModalInfo').textContent =
+        (q.detail ? q.detail + ' • ' : '') +
+        'Gelap (%): ' + q.ratios.map(function (r) { return r.label + '=' + r.ratio + '%'; }).join(', ');
+
+      var grid = document.getElementById('optPickerGrid');
+      grid.innerHTML = '';
+      var opts = appState.layout.answerGrid.options.concat(['']);
+      opts.forEach(function (o) {
+        var b = document.createElement('button');
+        b.type = 'button';
+        b.className = 'btn ' + (q.answer === o ? 'btn-primary' : 'btn-outline');
+        b.textContent = o ? o : 'Kosong (-)';
+        b.onclick = function () {
+          q.answer = o;
+          q.status = o ? 'ok' : 'empty';
+          closeEditModal();
+          renderAnswerPills();
+        };
+        grid.appendChild(b);
+      });
+
+      document.getElementById('editModal').classList.add('show');
+    }
+
+    function closeEditModal() {
+      document.getElementById('editModal').classList.remove('show');
+    }
+
+    function rescan() {
+      appState.currentScan = null;
+      appState.stabilityCount = 0;
+      updateStabilityBar(0);
+      document.getElementById('confirmView').style.display = 'none';
+      document.getElementById('confirmFooter').classList.remove('show');
+      document.getElementById('cameraView').style.display = 'block';
+    }
+
+    /**
+     * ========================================================================
+     * SIMPAN KE SPREADSHEET (google.script.run + cek duplikat)
+     * ========================================================================
+     */
+    function submitScan(duplicateAction) {
+      var selTest = getSelectedTest();
+      if (!selTest) {
+        showGlobalToast('Pilih Kode Tes terlebih dahulu di bagian atas.', 'err');
+        return;
+      }
+      var idSiswa = document.getElementById('idSiswaInput').value.trim();
+      var nama = document.getElementById('namaInput').value.trim();
+      if (!idSiswa && !nama) {
+        showGlobalToast('ID Siswa atau Nama harus diisi sebelum menyimpan.', 'warn');
+        return;
+      }
+
+      var flagged = appState.currentScan.questions
+        .filter(function (q) { return q.status === 'double' || q.status === 'ragu'; })
+        .map(function (q) { return q.number + '(' + q.status + ')'; });
+
+      var payload = {
+        kodeTes: selTest.kodeTes,
+        idSiswa: idSiswa,
+        nama: nama,
+        kelas: document.getElementById('kelasInput').value.trim(),
+        cabang: document.getElementById('cabangInput').value.trim(),
+        answers: appState.currentScan.questions.map(function (q) { return q.answer; }),
+        catatan: flagged.length ? 'Cek no: ' + flagged.join(', ') : '',
+        discanOleh: document.getElementById('operatorName').value.trim() || 'Pengawas',
+        duplicateAction: duplicateAction,
+        pin: appState.pin
+      };
+
+      var btn = document.getElementById('btnSaveNext');
+      btn.disabled = true;
+      btn.textContent = 'Menyimpan...';
+
+var gasUrl = getGasUrl();
+      if (!gasUrl) {
+        btn.disabled = false;
+        btn.textContent = 'Simpan & Scan Berikutnya';
+        openGasModal();
+        return;
+      }
+      fetch(gasUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+        body: JSON.stringify({ action: 'simpanRespon', payload: payload })
+      })
+        .then(function (r) { return r.json(); })
+        .then(function (res) {
+          btn.disabled = false;
+          btn.textContent = 'Simpan & Scan Berikutnya';
+          if (res.status === 'ERROR') throw new Error(res.message || 'Gagal menyimpan');
+          if (res.status === 'DUPLICATE') {
+            var ex = res.existing;
+            document.getElementById('dupMessage').innerHTML =
+              'ID <strong>' + ex.idSiswa + '</strong> (' + (ex.nama || '-') + ') sudah pernah discan untuk tes <strong>' + selTest.kodeTes + '</strong> pada ' + ex.timestamp + ' (Nilai: <strong>' + ex.nilai + '</strong>).';
+            document.getElementById('dupModal').classList.add('show');
+            return;
+          }
+          if (res.status === 'SAVED') {
+            var r = res.result;
+            showGlobalToast(
+              'Tersimpan! ' + r.nama + ' (' + r.idSiswa + ') — Benar: ' + r.benar + ', Salah: ' + r.salah + ', Kosong: ' + r.kosong + ' | Nilai: ' + r.nilai,
+              'ok'
+            );
+            rescan();
+          }
+        })
+        .catch(function (err) {
+          btn.disabled = false;
+          btn.textContent = 'Simpan & Scan Berikutnya';
+          showGlobalToast('Gagal menyimpan: ' + err.message, 'err');
+        });
+    }
+
+    function resolveDuplicate(action) {
+      document.getElementById('dupModal').classList.remove('show');
+      if (action === 'cancel') return;
+      submitScan(action);
+    }
+
+    function showGlobalToast(msg, type) {
+      var el = document.getElementById('globalToast');
+      el.textContent = msg;
+      el.className = 'alert-banner ' + (type || 'ok') + ' show';
+      window.scrollTo(0, 0);
+      setTimeout(function () {
+        el.className = 'alert-banner';
+      }, 6500);
+    }
+  </script>
+</body>
+</html>
