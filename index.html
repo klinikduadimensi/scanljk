@@ -41,7 +41,8 @@
     kode_tes_aktif: true,    // true | false
     kode_tes_digit: 2,       // 2 atau 3 digit
     ambang_atas: 45,         // % piksel gelap minimum agar dianggap terisi
-    ambang_bawah: 22         // % batas bawah status 'ragu' (hapusan/tipis)
+    ambang_bawah: 22,        // % batas bawah status 'ragu' (hapusan/tipis)
+    mapel_config: '[]'       // JSON array [{nama, dari, sampai}]
   };
 
   function clamp(num, min, max) {
@@ -63,7 +64,7 @@
    */
   function normalizeConfig(raw) {
     var cfg = Object.assign({}, DEFAULT_CONFIG, raw || {});
-    cfg.jumlah_soal = clamp(parseInt(cfg.jumlah_soal, 10) || 40, 10, 100);
+    cfg.jumlah_soal = clamp(parseInt(cfg.jumlah_soal, 10) || 40, 10, 160);
     var rawKolom = String(cfg.jumlah_kolom || 'auto').trim().toLowerCase();
     cfg.jumlah_kolom = ['1', '2', '3', '4'].indexOf(rawKolom) !== -1 ? rawKolom : 'auto';
     cfg.opsi = String(cfg.opsi || 'E').toUpperCase() === 'D' ? 'D' : 'E';
@@ -2347,8 +2348,11 @@ var gasUrl = getGasUrl();
           }
           if (res.status === 'SAVED') {
             var r = res.result;
+            var mapelInfo = (r.nilaiMapel && r.nilaiMapel.length)
+              ? ' [' + r.nilaiMapel.map(function (m) { return m.nama + ': ' + m.nilai; }).join(', ') + ']'
+              : '';
             showGlobalToast(
-              'Tersimpan! ' + r.nama + ' (' + r.idSiswa + ') — Benar: ' + r.benar + ', Salah: ' + r.salah + ', Kosong: ' + r.kosong + ' | Nilai: ' + r.nilai,
+              'Tersimpan! ' + r.nama + ' (' + r.idSiswa + ') — Benar: ' + r.benar + ', Salah: ' + r.salah + ', Kosong: ' + r.kosong + ' | Nilai: ' + r.nilai + mapelInfo,
               'ok'
             );
             rescan();
